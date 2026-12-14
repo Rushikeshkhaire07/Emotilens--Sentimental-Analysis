@@ -1,289 +1,559 @@
-import streamlit as st
-import spacy
-from textblob import TextBlob
-from wordcloud import WordCloud
-import matplotlib.pyplot as plt
-import numpy as np
+from __future__ import annotations
+
 from collections import Counter
-from transformers import pipeline
-import yake
+import streamlit as st
+
+from ui_components import render_module_banner
+
+_SAMPLE_PRESETS = {
+    "Product launch": (
+        "We finally shipped EmotiLens 2.0 today and the response from early testers has been incredible! "
+        "Seeing real-time emotion charts animate smoothly on screen makes every late night worth it. "
+        "What feature should we showcase first during tomorrow's live demo?"
+    ),
+    "Critical feedback": (
+        "I am really frustrated with how slow the legacy dashboard feels when uploading large files. "
+        "Repeated timeouts during peak hours waste valuable team time and hurt confidence in the tool. "
+        "Please prioritize performance profiling and clearer loading indicators!"
+    ),
+    "Keynote opener": (
+        "Imagine walking into a room and instantly understanding not just what people say, "
+        "but how they truly feel. Today we bridge human expression and machine intelligence "
+        "with clarity, empathy, and measurable insight."
+    ),
+    "Mixed review": (
+        "The new visual analytics look sleek and the interactive filters are surprisingly intuitive, "
+        "though the initial model warm-up still takes a few seconds longer than expected. "
+        "Overall, it is a promising step forward for our research workflow."
+    ),
+}
+
+_EMOTION_EMOJIS = {
+    "anger": "😠",
+    "disgust": "🤢",
+    "fear": "😨",
+    "joy": "😄",
+    "neutral": "😐",
+    "sadness": "😢",
+    "surprise": "😲",
+}
+
+_EMOTION_INSIGHTS = {
+    "joy": "creates a positive, uplifting tone that encourages reader buy-in.",
+    "sadness": "evokes empathy and signals vulnerability or disappointment.",
+    "anger": "conveys strong urgency, dissatisfaction, or firm conviction.",
+    "fear": "highlights perceived risks, uncertainty, or caution.",
+    "disgust": "expresses sharp disapproval or aversion toward an experience.",
+    "surprise": "captures attention and signals unexpected developments.",
+    "neutral": "maintains balanced, objective, matter-of-fact framing.",
+}
+
+
+@st.cache_resource(show_spinner="Loading DistilRoBERTa emotion model...")
+def _load_emotion_classifier():
+    from transformers import pipeline
+
+    model_id = "j-hartmann/emotion-english-distilroberta-base"
+    try:
+        return pipeline(
+            "text-classification",
+            model=model_id,
+            top_k=None,
+            local_files_only=True,
+        )
+    except Exception:
+        return pipeline(
+            "text-classification",
+            model=model_id,
+            top_k=None,
+        )
+
+
+@st.cache_resource(show_spinner="Loading spaCy English model...")
+def _load_spacy_model():
+    import spacy
+
+    try:
+        return spacy.load("en_core_web_sm")
+    except OSError as exc:
+        raise RuntimeError(
+            "spaCy model 'en_core_web_sm' is not installed. "
+            "Install it via requirements.txt or run: python -m spacy download en_core_web_sm"
+        ) from exc
+
+
+@st.cache_resource
+def _load_keyword_extractor():
+    import yake
+
+    return yake.KeywordExtractor(
+        lan="en",
+        n=3,
+        dedupLim=0.3,
+        top=8,
+        features=None,
+    )
+
+
+@st.cache_data(max_entries=64, show_spinner=False)
+def _run_text_pipeline(text: str) -> dict:
+    classifier = _load_emotion_classifier()
+    nlp = _load_spacy_model()
+    kw_extractor = _load_keyword_extractor()
+
+    raw_emotions = classifier(text, truncation=True, max_length=512)
+    emotions = (
+        raw_emotions[0]
+        if raw_emotions and isinstance(raw_emotions[0], list)
+        else raw_emotions
+    )
+    emotions_sorted = sorted(emotions, key=lambda item: item["score"], reverse=True)
+
+    doc = nlp(text)
+    words = [tok.text for tok in doc if not tok.is_punct and not tok.is_space]
+    sentences = list(doc.sents)
+
+    if sentences:
+        avg_sent_len = sum(
+            len([tok for tok in sent if not tok.is_punct and not tok.is_space])
+            for sent in sentences
+        ) / len(sentences)
+    else:
+        avg_sent_len = 0.0
+
+    questions = sum(1 for sent in sentences if sent.text.strip().endswith("?"))
+    exclamations = sum(1 for sent in sentences if sent.text.strip().endswith("!"))
+    personal_pronouns = sum(
+        1
+        for tok in doc
+        if tok.pos_ == "PRON" and tok.text.lower() in {"i", "we", "you"}
+    )
+    engagement_score = min((questions + exclamations) * 20 + personal_pronouns * 10, 100)
+
+    pos_counts = Counter(tok.pos_ for tok in doc)
+    repeated_words = [
+        word
+        for word, count in Counter(
+            tok.text.lower()
+            for tok in doc
+            if not tok.is_stop and not tok.is_punct and not tok.is_space
+        ).items()
+        if count > 2
+    ]
+
+    style_markers = {
+        "Direct": sum(1 for sent in sentences if len(sent.text.split()) < 15),
+        "Descriptive": sum(1 for tok in doc if tok.pos_ == "ADJ"),
+        "Active": sum(1 for tok in doc if tok.pos_ == "VERB"),
+        "Personal": personal_pronouns,
+    }
+
+    keywords = [
+        (kw, round((1.0 - float(score)) * 100, 1))
+        for kw, score in kw_extractor.extract_keywords(text)
+        if (1.0 - float(score)) * 100 > 25
+    ]
+
+    return {
+        "emotions": [
+            {"emotion": e["label"].capitalize(), "key": e["label"].lower(), "score": float(e["score"])}
+            for e in emotions_sorted
+        ],
+        "words": words,
+        "num_words": len(words),
+        "num_sentences": len(sentences),
+        "avg_sent_len": round(avg_sent_len, 1),
+        "questions": questions,
+        "exclamations": exclamations,
+        "personal_pronouns": personal_pronouns,
+        "engagement_score": engagement_score,
+        "pos_counts": dict(pos_counts),
+        "repeated_words": repeated_words,
+        "style_markers": style_markers,
+        "keywords": keywords,
+    }
+
+
+def _apply_preset() -> None:
+    choice = st.session_state.get("text_preset_pills")
+    if choice and choice in _SAMPLE_PRESETS:
+        preset_text = _SAMPLE_PRESETS[choice]
+        st.session_state["text_sentiment_input"] = preset_text
+        st.session_state["text_active_query"] = preset_text
+
 
 class TextSentimentModule:
-    def __init__(self):
-        self.emotion_classifier = pipeline("text-classification", model="j-hartmann/emotion-english-distilroberta-base", return_all_scores=True)
-        self.nlp = spacy.load("en_core_web_sm")
-        self.kw_extractor = yake.KeywordExtractor(
-            lan="en",
-            n=3,
-            dedupLim=0.3,
-            top=7,
-            features=None
+    def run(self) -> None:
+        render_module_banner(
+            title="Text Sentiment & Tone Studio",
+            subtitle="Explore 7-emotion classification, linguistic structure, clarity, and audience engagement.",
+            badge="NLP · DistilRoBERTa + spaCy",
+            tag="Interactive Radar & Bars",
+            accent="#5B5BD6",
+            tint="rgba(91, 91, 214, 0.16)",
+            key="text_module_banner",
         )
-        self.emotion_emojis = {
-            "anger": "😠", "disgust": "🤢", "fear": "😨", "joy": "😄",
-            "neutral": "😐", "sadness": "😢", "surprise": "😲"
-        }
-        
-    def run(self):
-        with st.expander("ℹ️ About this module"):
-            st.markdown("""
-    <div style="padding:15px; border-radius:10px; background:#f8f9fa;">
-    <h3 style="color:#29b6f6; margin-bottom:15px;">Master Your Message ✍️</h3>
-    
-    ✨ **What text analysis reveals**:
-    
-    <div style="margin-left:20px; margin-top:10px;">
-    
-    <br>🔹 <strong>Emotional Layers</strong><br>
-   
-    - Primary feeling detection<br>
-    - Secondary emotion mix<br>
-    - Tone consistency
-    
-    <br>🔹 <strong>Content Effectiveness</strong><br>
-    - Readability score<br>
-    - Engagement potential<br>
-    - Style assessment
-    
-    <br>🔹 <strong>Writing Enhancements</strong><br>
-    - Repetition alerts<br>
-    - Complexity analysis<br>
-    - Impact suggestions
-    
-    </div>
-    
-    <p style="margin-top:15px; color:#666; font-style:italic;">
-    Perfect for emails, speeches, surveys, or creative writing!</p>
-    </div>
-    """, unsafe_allow_html=True)
-        
-        text_input = st.text_area("Enter your text here:", height=150, help="Type or paste your text for analysis")
-        
-        if st.button("Analyze Text", use_container_width=True):
-            if text_input.strip():
-                with st.spinner("🔍 Analyzing your text..."):
-                    self.analyze_text(text_input)
-            else:
-                st.warning("Please enter some text to analyze.")
 
-    def analyze_text(self, text):
-        col1, col2 = st.columns(2)
-        
-        with col1:
-            st.subheader("📊 Emotion Analysis")
-            emotions = self.emotion_classifier(text)[0]
-            top_emotion = max(emotions, key=lambda x: x['score'])
-            emotions.sort(key=lambda x: x['score'], reverse=True)
-            
-            st.metric(
-                "Main Emotion", 
-                f"{top_emotion['label'].capitalize()} {self.emotion_emojis.get(top_emotion['label'], '😐')}", 
-                delta=f"{top_emotion['score']*100:.1f}% confidence"
+        with st.expander("About this module", icon=":material/info:"):
+            st.markdown(
+                """
+                - **Emotional layers:** Scores 7 emotions (`joy`, `anger`, `sadness`, `fear`, `surprise`, `disgust`, `neutral`).
+                - **Linguistic telemetry:** Extracts parts of speech, sentence length clarity, and repetition hints via `spaCy`.
+                - **Topic & engagement signals:** Surfaces key phrases via `YAKE` and measures interactive cues.
+                """
             )
-            
-            fig, ax = plt.subplots()
-            scores = [e['score'] for e in emotions]
-            labels = [e['label'].capitalize() for e in emotions]
-            ax.barh(labels, scores, color=plt.cm.viridis(np.linspace(0,1,len(labels))))
-            ax.set_xlim(0, 1)
-            ax.set_title("Emotional Tone Distribution")
-            st.pyplot(fig)
-        
-        with col2:
-            st.subheader("📈 Text Overview")
-            doc = self.nlp(text)
-            
-            words = [token.text for token in doc if not token.is_punct]
-            num_words = len(words)
-            num_sentences = len(list(doc.sents))
-            
-            cols = st.columns(2)
-            cols[0].metric("Total Words", num_words)
-            cols[1].metric("Number of Sentences", num_sentences)
-            
-            st.progress(top_emotion['score'], text=f"Emotion Strength: {top_emotion['score']*100:.1f}%")
-            
-            wordcloud = WordCloud(
-                width=800, 
-                height=400,
-                background_color='white',
-                colormap='viridis',
-                max_words=100
-            ).generate(text)
-            fig, ax = plt.subplots()
-            ax.imshow(wordcloud, interpolation='bilinear')
-            ax.axis('off')
-            ax.set_title("Most Used Words")
-            st.pyplot(fig)
-        
-        # Detailed Analysis section
-        st.subheader("🔍 Detailed Analysis")
-        tabs = st.tabs([
-            "Main Topics", 
-            "Word Usage", 
-            "Message Clarity",
-            "Engagement Level",
-            "Communication Style",
-            "Key Takeaways"
-        ])
-        
-        with tabs[0]:
-            keywords = self.kw_extractor.extract_keywords(text)
-            if keywords:
-                st.write("### 🎯 Key Topics Discussed")
-                for kw, score in keywords:
-                    if (1 - score) * 100 > 30:
-                        st.write(f"- **{kw}**")
-        
-        with tabs[1]:
-            word_types = Counter([token.pos_ for token in doc])
-            friendly_names = {
-                'NOUN': 'People, Places, Things',
-                'VERB': 'Action Words',
-                'ADJ': 'Descriptive Words',
-                'ADV': 'Action Modifiers',
-                'PRON': 'Pronouns'
-            }
-            
-            plot_data = {friendly_names.get(k, k): v 
-                        for k, v in word_types.items() 
-                        if k in friendly_names}
-            
-            if plot_data:
-                fig, ax = plt.subplots(figsize=(10, 6))
-                wedges, texts, autotexts = ax.pie(
-                    plot_data.values(),
-                    labels=plot_data.keys(),
-                    autopct='%1.1f%%',
-                    textprops={'fontsize': 8}
+
+        st.session_state.setdefault("text_sentiment_input", _SAMPLE_PRESETS["Product launch"])
+        st.session_state.setdefault("text_active_query", "")
+
+        st.pills(
+            "Load a sample preset",
+            options=list(_SAMPLE_PRESETS.keys()),
+            key="text_preset_pills",
+            on_change=_apply_preset,
+            help="Click any preset to populate and analyze sample text immediately.",
+        )
+
+        with st.form("text_analysis_form", border=True):
+            text_input = st.text_area(
+                "Text to analyze",
+                height=150,
+                max_chars=5000,
+                key="text_sentiment_input",
+                placeholder="Paste an email, product review, speech excerpt, or survey response...",
+            )
+            with st.container(horizontal=True, vertical_alignment="center"):
+                submitted = st.form_submit_button(
+                    "Analyze text",
+                    type="primary",
+                    icon=":material/analytics:",
+                    width="stretch",
                 )
-                ax.set_title("Word Distribution")
-                plt.setp(autotexts, size=7)
-                plt.setp(texts, size=7)
-                st.pyplot(fig)
 
-        with tabs[2]:
-            st.write("### 📋 Message Clarity Analysis")
-            sentences = list(doc.sents)
-            avg_len = sum(len([token for token in sent if not token.is_punct]) 
-                         for sent in sentences) / len(sentences)
-            
-            # Clarity insights
-            if avg_len < 15:
-                clarity_level = "Very Clear"
-                clarity_note = "Your message is concise and easy to understand."
-            elif avg_len < 25:
-                clarity_level = "Clear"
-                clarity_note = "Your message maintains good clarity with balanced sentence length."
+        if submitted:
+            if text_input.strip():
+                st.session_state["text_active_query"] = text_input.strip()
             else:
-                clarity_level = "Complex"
-                clarity_note = "Consider breaking down some sentences for better understanding."
-            
-            st.write(f"**Message Clarity Level:** {clarity_level}")
-            st.write(clarity_note)
-            
-            # Check for repeated words
-            word_freq = Counter(token.text.lower() for token in doc if not token.is_stop and not token.is_punct)
-            repeated = [word for word, count in word_freq.items() if count > 2]
-            if repeated:
-                st.write("\n**Frequently Used Words:**")
-                st.write("Consider using synonyms for variety:", ", ".join(repeated))
+                st.warning("Enter some text before running analysis.", icon=":material/warning:")
+                return
 
-        with tabs[3]:
-            st.write("### 🎯 Engagement Analysis")
-            
-            # Analyze engagement factors
-            questions = len([sent for sent in sentences if sent.text.strip().endswith('?')])
-            exclamations = len([sent for sent in sentences if sent.text.strip().endswith('!')])
-            personal_pronouns = len([token for token in doc if token.pos_ == 'PRON' 
-                                  and token.text.lower() in ['i', 'we', 'you']])
-            
-            engagement_score = min((questions + exclamations) * 20 + personal_pronouns * 10, 100)
-            
-            st.write("**Engagement Indicators:**")
-            if questions > 0:
-                st.write(f"- ❓ Contains {questions} questions - creates interaction")
-            if exclamations > 0:
-                st.write(f"- ❗ Contains {exclamations} emphasis points - adds energy")
-            if personal_pronouns > 0:
-                st.write("- 👥 Uses personal pronouns - creates connection")
-                
-            st.progress(engagement_score/100, text=f"Engagement Level: {engagement_score}%")
+        active_text = st.session_state.get("text_active_query", "").strip()
+        if not active_text:
+            st.info(
+                "Pick a sample preset above or paste your own text and click **Analyze text**.",
+                icon=":material/lightbulb:",
+            )
+            return
 
-        with tabs[4]:
-            st.write("### 💬 Communication Style")
-            
-            # Analyze communication style
-            formal_indicators = len([token for token in doc if len(token.text) > 6])
-            informal_markers = len([token for token in doc if token.text.lower() 
-                                 in ['like', 'just', 'maybe', 'pretty', 'kind of']])
-            
-            style_markers = {
-                'Direct': len([sent for sent in sentences if len(sent.text.split()) < 15]),
-                'Descriptive': len([token for token in doc if token.pos_ == 'ADJ']),
-                'Active': len([token for token in doc if token.pos_ == 'VERB']),
-                'Personal': personal_pronouns
+        with st.skeleton(height=420):
+            self.analyze_text(active_text)
+
+    def analyze_text(self, text: str) -> None:
+        import pandas as pd
+
+        result = _run_text_pipeline(text)
+        emotions = result["emotions"]
+        if not emotions:
+            st.error("Unable to classify emotions for this text.")
+            return
+
+        top = emotions[0]
+        top_key = top["key"]
+        top_emoji = _EMOTION_EMOJIS.get(top_key, "😐")
+
+        if result["avg_sent_len"] < 15:
+            clarity_level = "Very clear"
+            clarity_note = "Concise sentence structure that reads smoothly."
+        elif result["avg_sent_len"] < 25:
+            clarity_level = "Balanced"
+            clarity_note = "Well-paced sentences balancing detail and readability."
+        else:
+            clarity_level = "Complex"
+            clarity_note = "Longer sentences detected — splitting dense clauses can improve scanability."
+
+        # KPI summary row
+        with st.grid(4, gap="medium"):
+            st.metric(
+                "Dominant emotion",
+                f"{top['emotion']} {top_emoji}",
+                f"{top['score'] * 100:.1f}% confidence",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Word count",
+                f"{result['num_words']:,}",
+                f"{result['num_sentences']} sentences",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Clarity level",
+                clarity_level,
+                f"{result['avg_sent_len']} words / sentence",
+                border=True,
+                height="stretch",
+            )
+            st.metric(
+                "Engagement score",
+                f"{result['engagement_score']}%",
+                "Interactive tone" if result["engagement_score"] >= 50 else "Informative tone",
+                border=True,
+                height="stretch",
+            )
+
+        st.space("small")
+
+        # Interactive ECharts row: Bar + Radar
+        emotion_df = pd.DataFrame(
+            {
+                "Emotion": [e["emotion"] for e in emotions],
+                "Confidence": [round(e["score"] * 100, 1) for e in emotions],
             }
-            
-            dominant_style = max(style_markers.items(), key=lambda x: x[1])[0]
-            
-            st.write(f"**Primary Communication Style:** {dominant_style}")
-            st.write("\n**Style Characteristics:**")
-            for style, count in style_markers.items():
-                if count > 0:
-                    st.write(f"- {style} elements detected")
+        )
 
-        with tabs[5]:
-            st.write("### 💡 Key Takeaways")
-            
-            # Generate key insights
-            takeaways = []
-            
-            # Emotion-based takeaway
-            if top_emotion['score'] > 0.5:
-                takeaways.append(f"Strong {top_emotion['label']} tone suggests {self._get_emotion_insight(top_emotion['label'])}")
-            
-            # Clarity takeaway
-            takeaways.append(f"Message clarity is {clarity_level.lower()} - {self._get_clarity_suggestion(clarity_level)}")
-            
-            # Engagement takeaway
-            if engagement_score > 70:
-                takeaways.append("Highly engaging content with good audience connection")
-            elif engagement_score > 40:
-                takeaways.append("Moderate engagement level - consider adding more interactive elements")
-            else:
-                takeaways.append("Could benefit from more engaging elements like questions or personal examples")
-            
-            # Style takeaway
-            takeaways.append(f"Communication style is primarily {dominant_style.lower()} - {self._get_style_insight(dominant_style)}")
-            
-            for takeaway in takeaways:
-                st.write(f"- {takeaway}")
+        col_bar, col_radar = st.columns(2, gap="medium")
+        with col_bar:
+            with st.container(border=True, height="stretch"):
+                st.markdown("**Emotion confidence ranking**")
+                st.caption("Click any bar to inspect how that emotional signal shapes your message.")
+                bar_event = st.echarts_chart(
+                    {
+                        "tooltip": {"trigger": "axis", "valueFormatter": "%.1f%%"},
+                        "grid": {"left": "18%", "right": "10%", "top": 18, "bottom": 28},
+                        "dataset": {"source": emotion_df},
+                        "xAxis": {"type": "value", "max": 100, "axisLabel": {"formatter": "{value}%"}},
+                        "yAxis": {"type": "category", "inverse": True},
+                        "series": [
+                            {
+                                "type": "bar",
+                                "name": "Confidence",
+                                "selectedMode": "single",
+                                "encode": {"x": "Confidence", "y": "Emotion"},
+                                "label": {"show": True, "position": "right", "formatter": "{@[1]}%"},
+                            }
+                        ],
+                    },
+                    height=310,
+                    on_select="rerun",
+                    key="text_emotion_bar_chart",
+                    alt=f"Horizontal bar chart of emotion scores led by {top['emotion']} at {top['score']*100:.1f}%",
+                )
 
-    def _get_emotion_insight(self, emotion):
-        insights = {
-            'joy': "creates a positive and uplifting message",
-            'sadness': "may evoke empathy from your audience",
-            'anger': "conveys strong conviction or urgency",
-            'fear': "highlights important concerns or risks",
-            'surprise': "captures attention effectively",
-            'neutral': "maintains professional objectivity"
-        }
-        return insights.get(emotion.lower(), "influences the message tone")
+                selected_rows = [
+                    idx
+                    for group in getattr(bar_event.selection, "selected", [])
+                    for idx in group.get("data_indices", [])
+                ]
+                if selected_rows:
+                    picked = emotions[selected_rows[0]]
+                    st.info(
+                        f"**{picked['emotion']} ({picked['score']*100:.1f}%):** "
+                        f"{_EMOTION_INSIGHTS.get(picked['key'], 'Shapes message tone.')}",
+                        icon=":material/insights:",
+                    )
 
-    def _get_clarity_suggestion(self, level):
-        suggestions = {
-            "Very Clear": "maintains excellent readability",
-            "Clear": "effectively balances detail and simplicity",
-            "Complex": "could be simplified for broader understanding"
-        }
-        return suggestions.get(level, "consider audience comprehension")
+        with col_radar:
+            with st.container(border=True, height="stretch"):
+                st.markdown("**7-emotion radar fingerprint**")
+                st.caption("Visualizes the emotional balance across all seven classes.")
+                radar_indicators = [{"name": e["emotion"], "max": 100} for e in emotions]
+                radar_values = [round(e["score"] * 100, 1) for e in emotions]
+                st.echarts_chart(
+                    {
+                        "tooltip": {"trigger": "item"},
+                        "radar": {
+                            "indicator": radar_indicators,
+                            "radius": "66%",
+                        },
+                        "series": [
+                            {
+                                "type": "radar",
+                                "data": [{"value": radar_values, "name": "Emotion profile (%)"}],
+                                "areaStyle": {"opacity": 0.25},
+                            }
+                        ],
+                    },
+                    height=310,
+                    key="text_emotion_radar_chart",
+                    alt=f"Radar profile across 7 emotions peaking on {top['emotion']}",
+                )
 
-    def _get_style_insight(self, style):
-        insights = {
-            'Direct': "gets the message across efficiently",
-            'Descriptive': "creates vivid understanding",
-            'Active': "keeps the message dynamic",
-            'Personal': "builds strong connection with audience"
-        }
-        return insights.get(style, "suits the content well")
+        st.space("small")
+        st.subheader("Detailed linguistic breakdown", icon=":material/manage_search:")
+
+        tabs = st.tabs(
+            [
+                "Topics & Word Cloud",
+                "Word Usage",
+                "Clarity & Style",
+                "Engagement & Takeaways",
+            ],
+            on_change="rerun",
+        )
+
+        if tabs[0].open:
+            with tabs[0]:
+                t_col1, t_col2 = st.columns([1, 1.3], gap="medium")
+                with t_col1:
+                    with st.container(border=True, height="stretch"):
+                        st.markdown("**Key topics extracted (YAKE)**")
+                        if result["keywords"]:
+                            for kw, relevance in result["keywords"]:
+                                with st.container(horizontal=True, vertical_alignment="center"):
+                                    st.markdown(f"- **{kw}**")
+                                    st.badge(f"{relevance:.0f}% match", color="violet")
+                        else:
+                            st.caption("No prominent multi-word keyphrases crossed the threshold.")
+                with t_col2:
+                    with st.container(border=True, height="stretch"):
+                        st.markdown("**Word cloud**")
+                        if result["words"]:
+                            try:
+                                from wordcloud import WordCloud
+
+                                is_dark = getattr(st.context.theme, "type", "light") == "dark"
+                                bg_color = "#141724" if is_dark else "#FFFFFF"
+                                colormap = "cool" if is_dark else "viridis"
+                                wc = WordCloud(
+                                    width=800,
+                                    height=380,
+                                    background_color=bg_color,
+                                    colormap=colormap,
+                                    max_words=100,
+                                ).generate(" ".join(result["words"]))
+                                st.image(
+                                    wc.to_array(),
+                                    width="stretch",
+                                    alt="Word cloud highlighting the most frequent words in the analyzed text",
+                                )
+                            except ValueError:
+                                st.caption("Not enough meaningful words to render a word cloud.")
+                        else:
+                            st.caption("No words detected to build a word cloud.")
+
+        if tabs[1].open:
+            with tabs[1]:
+                friendly_names = {
+                    "NOUN": "Nouns (Entities)",
+                    "VERB": "Verbs (Actions)",
+                    "ADJ": "Adjectives (Descriptors)",
+                    "ADV": "Adverbs (Modifiers)",
+                    "PRON": "Pronouns",
+                }
+                pos_rows = [
+                    {"Category": label, "Count": result["pos_counts"][tag]}
+                    for tag, label in friendly_names.items()
+                    if result["pos_counts"].get(tag, 0) > 0
+                ]
+                if pos_rows:
+                    pos_df = pd.DataFrame(pos_rows)
+                    st.echarts_chart(
+                        {
+                            "tooltip": {"trigger": "item", "formatter": "{b}: {c} ({d}%)"},
+                            "legend": {"bottom": 0},
+                            "dataset": {"source": pos_df},
+                            "series": [
+                                {
+                                    "type": "pie",
+                                    "radius": ["44%", "72%"],
+                                    "center": ["50%", "45%"],
+                                    "label": {"formatter": "{b}: {d}%"},
+                                    "encode": {"itemName": "Category", "value": "Count"},
+                                }
+                            ],
+                        },
+                        height=340,
+                        key="text_pos_donut",
+                        alt="Donut chart showing parts-of-speech distribution across nouns, verbs, adjectives, adverbs, and pronouns",
+                    )
+                else:
+                    st.caption("Not enough parts-of-speech tokens detected to render distribution.")
+
+        if tabs[2].open:
+            with tabs[2]:
+                c_col1, c_col2 = st.columns(2, gap="medium")
+                with c_col1:
+                    with st.container(border=True, height="stretch"):
+                        st.markdown(f"**Message clarity: {clarity_level}**")
+                        st.write(clarity_note)
+                        if result["repeated_words"]:
+                            st.markdown("**Frequently repeated terms:**")
+                            st.caption(", ".join(result["repeated_words"][:12]))
+                        else:
+                            st.caption("Good lexical variety — no non-stopword terms repeated excessively.")
+                with c_col2:
+                    with st.container(border=True, height="stretch"):
+                        st.markdown("**Communication style mix**")
+                        style_markers = result["style_markers"]
+                        dominant_style = max(style_markers.items(), key=lambda x: x[1])[0]
+                        st.badge(f"Primary: {dominant_style}", icon=":material/style:", color="blue")
+                        style_df = pd.DataFrame(
+                            {
+                                "Style": list(style_markers.keys()),
+                                "Signals": list(style_markers.values()),
+                            }
+                        )
+                        st.echarts_chart(
+                            {
+                                "tooltip": {"trigger": "axis"},
+                                "dataset": {"source": style_df},
+                                "xAxis": {"type": "category"},
+                                "yAxis": {"type": "value"},
+                                "series": [{"type": "bar", "encode": {"x": "Style", "y": "Signals"}}],
+                            },
+                            height=240,
+                            key="text_style_bar",
+                            alt=f"Bar chart of communication style signals led by {dominant_style}",
+                        )
+
+        if tabs[3].open:
+            with tabs[3]:
+                e_col1, e_col2 = st.columns([1, 1.3], gap="medium")
+                with e_col1:
+                    with st.container(border=True, height="stretch"):
+                        st.echarts_chart(
+                            {
+                                "series": [
+                                    {
+                                        "type": "gauge",
+                                        "progress": {"show": True, "width": 14},
+                                        "axisLine": {"lineStyle": {"width": 14}},
+                                        "axisTick": {"show": False},
+                                        "splitLine": {"length": 10},
+                                        "detail": {"valueAnimation": True, "formatter": "{value}%", "fontSize": 22},
+                                        "data": [{"value": result["engagement_score"], "name": "Engagement"}],
+                                    }
+                                ]
+                            },
+                            height=280,
+                            key="text_engagement_gauge",
+                            alt=f"Engagement gauge showing {result['engagement_score']}% interactive engagement",
+                        )
+                with e_col2:
+                    with st.container(border=True, height="stretch"):
+                        st.markdown("**Actionable takeaways**")
+                        st.markdown(
+                            f"- **Emotional tone:** Strong `{top_key}` ({top['score']*100:.1f}%) "
+                            f"{_EMOTION_INSIGHTS.get(top_key, 'shapes the tone.')}"
+                        )
+                        st.markdown(f"- **Questions & emphasis:** {result['questions']} questions, {result['exclamations']} exclamations, {result['personal_pronouns']} personal pronouns.")
+                        if result["engagement_score"] > 70:
+                            st.markdown("- **Audience hook:** Highly engaging — keeps readers actively involved.")
+                        elif result["engagement_score"] > 40:
+                            st.markdown("- **Audience hook:** Moderate engagement — adding a direct question could boost response.")
+                        else:
+                            st.markdown("- **Audience hook:** Informative framing — consider personal pronouns or a call to action if persuasion is the goal.")
+
+
+def main() -> None:
+    st.set_page_config(
+        page_title="EmotiLens — Text Sentiment",
+        page_icon=":material/edit_note:",
+        layout="wide",
+    )
+    TextSentimentModule().run()
+
+
+if __name__ == "__main__":
+    main()
