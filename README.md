@@ -8,6 +8,16 @@ EmotiLens is an animated, interactive multi-modal Streamlit application for anal
 - **X/Twitter Pulse (`twitter_sentiment.py`)**: Curated offline demo datasets + live X API v2 recent search (`cardiffnlp/twitter-roberta-base-sentiment` with fast local TextBlob fallback), interactive donut filtering, and hourly trend charts.
 - **WhatsApp Telemetry (`whatsapp_sentiment.py`)**: Android & iOS `.txt` chat parser, zoomable ECharts activity timelines, click-to-filter word frequencies, emoji analytics, and TextBlob mood trends.
 
+## Emotilens Architecture
+
+ <img width="1306" height="1034" alt="image" src="https://github.com/user-attachments/assets/9bc33d77-d5e6-4e15-b272-6689f14445ad" />
+
+
+## System Workflow 
+
+<img width="1246" height="698" alt="image" src="https://github.com/user-attachments/assets/f5f5fe29-4a48-406e-965d-5592c2ebd013" />
+
+
 ## Setup (Local)
 
 Python **3.14** is supported (pinned in `runtime.txt`).
